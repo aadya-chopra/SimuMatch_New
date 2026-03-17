@@ -16,7 +16,7 @@ def _safe_parse_llm_json(text: str):
         return None
 
 
-def llm_event_lookup(primary_sports, gender=None, location=None, time_horizon=None, llm=None):
+def llm_event_lookup(primary_sports, gender=None, location=None, location_mode="Global events", goal_event=None, experience_level=None, time_horizon=None, llm=None):
     if llm is None:
         print("DEBUG: LLM client is None")
         return None
@@ -51,10 +51,35 @@ JSON SCHEMA:
 """
 
     user_prompt = f"""
-Athlete primary sports: {primary_sports}
+Athlete profile:
+
+Primary sports: {primary_sports}
 Gender: {gender or "any"}
-Location: {location or "global"}
-Target participation window: {time_horizon or "any time"}
+Experience level: {experience_level or "any"}
+Target event type: {goal_event or "any endurance event"}
+
+Preferred location: {location or "global"}
+Location mode: {location_mode}
+
+Participation timeline: {time_horizon or "any time"}
+
+Find upcoming endurance participation events suitable for this athlete.
+
+Rules:
+- Only participation endurance events
+- Athletes must be able to register
+- DO NOT include professional races
+- EXCLUDE:
+  Tour de France
+  UCI World Tour
+  Giro d’Italia
+  Olympics
+- Prefer:
+  Ironman
+  Ironman 70.3
+  Triathlon races
+  Marathons
+- Events must be future events
 """
 
     try:

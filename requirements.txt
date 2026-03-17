@@ -12,3 +12,6 @@ python-dotenv
 shap
 streamlit 
 torch 
+groq
+matplotlib
+seaborn

@@ -560,6 +560,8 @@ def recommend_real_events_from_strava(
         profile_row=profile_row,
         primary_sports=primary_sports,
         gender=gender_text,
+        location=profile_row.get("location"),
+        location_mode=profile_row.get("location_mode"),
         time_horizon=time_horizon,
         llm=llm
     )
