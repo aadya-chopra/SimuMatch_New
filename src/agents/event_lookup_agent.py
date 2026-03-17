@@ -1,5 +1,6 @@
 from src.agents.event_lookup_llm import llm_event_lookup
 from src.agents.event_lookup_fallback import fallback_event_lookup
+from src.agents.event_validation import normalize_validate_events_df
 
 
 # ---------------------------------------------------
@@ -109,6 +110,11 @@ def event_lookup_agent(
 
         llm_df = filter_by_location(llm_df, location, location_mode)
 
+        llm_df = normalize_validate_events_df(
+            llm_df,
+            time_horizon=time_horizon,
+            grace_days=14,
+        )
         return llm_df.reset_index(drop=True)
 
     # ---------------------------------------------
@@ -130,4 +136,9 @@ def event_lookup_agent(
         location_mode
     )
 
+    fallback_df = normalize_validate_events_df(
+        fallback_df,
+        time_horizon=time_horizon,
+        grace_days=14,
+    )
     return fallback_df.reset_index(drop=True)

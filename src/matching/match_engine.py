@@ -17,6 +17,8 @@ from src.matching.ranker import (
     compute_location_score,
     compute_final_score
 )
+from src.matching.learned_ranker import score_events_with_model, calibrated_confidence_pct
+from src.xai.model_shap_explanations import shap_explanations
 
 EVENT_TRAINING_WEEKS = {
     "marathon": 16,
@@ -510,14 +512,18 @@ def filter_by_time_horizon(df, time_horizon):
 
     df = df.copy()
     df["date"] = pd.to_datetime(df["date"], errors="coerce")
-    today = pd.Timestamp.today()
+    today = pd.Timestamp.today().normalize()
+    grace_days = 14
 
     if time_horizon == "Within 3 months":
-        cutoff = today + pd.DateOffset(months=3)
+        cutoff = today + pd.DateOffset(months=3) + pd.Timedelta(days=grace_days)
     elif time_horizon == "Within 6 months":
-        cutoff = today + pd.DateOffset(months=6)
+        cutoff = today + pd.DateOffset(months=6) + pd.Timedelta(days=grace_days)
     elif time_horizon == "Within 1 year":
-        cutoff = today + pd.DateOffset(years=1)
+        cutoff = today + pd.DateOffset(years=1) + pd.Timedelta(days=grace_days)
+    elif time_horizon == "More than 1 year":
+        start = today + pd.DateOffset(years=1) - pd.Timedelta(days=grace_days)
+        return df[df["date"] >= start]
     else:
         return df  # Any time
 
@@ -605,6 +611,62 @@ def recommend_real_events_from_strava(
     final_scores = []
     training_scores = []
     confidence_scores = []
+    volume_scores = []
+    sport_match_scores = []
+    location_scores = []
+    difficulty_scores = []
+    distance_fit_scores = []
+
+    # Athlete distance benchmarks (km) from Strava
+    def _km(x):
+        try:
+            return float(x) / 1000.0
+        except Exception:
+            return 0.0
+
+    runs = strava_df[strava_df["type"] == "Run"] if strava_df is not None and not strava_df.empty else pd.DataFrame()
+    rides = strava_df[strava_df["type"] == "Ride"] if strava_df is not None and not strava_df.empty else pd.DataFrame()
+    swims = strava_df[strava_df["type"] == "Swim"] if strava_df is not None and not strava_df.empty else pd.DataFrame()
+    athlete_long_run_km = _km(runs["distance"].max()) if not runs.empty else float(profile_row.get("longest_distance", 0) or 0)
+    athlete_long_ride_km = _km(rides["distance"].max()) if not rides.empty else 0.0
+    athlete_long_swim_km = _km(swims["distance"].max()) if not swims.empty else 0.0
+
+    def _distance_fit(row) -> float:
+        """
+        Soft fit score in [0,1] based on how close the event distances are
+        to the athlete's recent longest sessions.
+        """
+        sport = str(row.get("sport", "")).lower()
+        # If we couldn't parse any distance, stay neutral
+        swim_km = float(row.get("swim_km", 0) or 0)
+        bike_km = float(row.get("bike_km", 0) or 0)
+        run_km = float(row.get("run_km", 0) or 0)
+        if swim_km <= 0 and bike_km <= 0 and run_km <= 0:
+            return 0.5
+
+        def ratio_fit(ath: float, target: float) -> float:
+            if target <= 0:
+                return 0.5
+            if ath <= 0:
+                return 0.35
+            r = ath / target
+            # 1.0 is ideal; below 0.5 is poor; above 1.0 is fine but not “more is better”
+            return float(np.clip(r, 0.0, 1.0))
+
+        if sport == "running":
+            return round(ratio_fit(athlete_long_run_km, run_km), 3)
+        if sport == "cycling":
+            return round(ratio_fit(athlete_long_ride_km, bike_km), 3)
+        if sport == "swimming":
+            return round(ratio_fit(athlete_long_swim_km, swim_km), 3)
+        if sport == "triathlon":
+            parts = [
+                ratio_fit(athlete_long_swim_km, swim_km) if swim_km > 0 else 0.5,
+                ratio_fit(athlete_long_ride_km, bike_km) if bike_km > 0 else 0.5,
+                ratio_fit(athlete_long_run_km, run_km) if run_km > 0 else 0.5,
+            ]
+            return round(float(np.mean(parts)), 3)
+        return 0.5
 
     for _, row in events_df.iterrows():
         volume_score = compute_volume_score(strava_df, row["sport"])
@@ -619,6 +681,9 @@ def recommend_real_events_from_strava(
              row["date"],
              strava_df
         )
+
+        difficulty_score = 1 - abs(training_feasibility - estimate_event_difficulty(row))
+        distance_fit_score = _distance_fit(row)
         
         confidence = compute_agent_confidence(
             similarity=row["similarity"],
@@ -629,14 +694,20 @@ def recommend_real_events_from_strava(
 
         training_scores.append(round(training_feasibility, 3))
         confidence_scores.append(confidence)
+        volume_scores.append(round(float(volume_score), 3))
+        sport_match_scores.append(round(float(sport_match), 3))
+        location_scores.append(round(float(location_score), 3))
+        difficulty_scores.append(round(float(difficulty_score), 3))
+        distance_fit_scores.append(round(float(distance_fit_score), 3))
     
         final = (
             0.30 * row["similarity"] +
             0.20 * training_feasibility +
             0.20 * sport_match +
             0.15 * volume_score +
-            0.10 * (1 - abs(training_feasibility - estimate_event_difficulty(row))) +
-            0.05 * location_score
+            0.10 * difficulty_score +
+            0.03 * location_score +
+            0.02 * distance_fit_score
         )
         
         final_scores.append(round(final, 4))
@@ -646,6 +717,11 @@ def recommend_real_events_from_strava(
     events_df["training_feasibility"] = training_scores
     events_df["agent_confidence"] = confidence_scores
     events_df["compatibility_score"] = final_scores
+    events_df["volume_score"] = volume_scores
+    events_df["sport_match_score"] = sport_match_scores
+    events_df["location_score"] = location_scores
+    events_df["difficulty_match_score"] = difficulty_scores
+    events_df["distance_fit_score"] = distance_fit_scores
 
     # --------------------------------------------------
     # 6️⃣ XAI layer
@@ -666,12 +742,39 @@ def recommend_real_events_from_strava(
     events_df = filter_by_time_horizon(events_df, time_horizon)
     if events_df.empty:
         return pd.DataFrame({"message": ["No events in selected time range"]})
+
+    # --------------------------------------------------
+    # 7.5️⃣ Optional learned ranker (Step 2.5)
+    # --------------------------------------------------
+    events_df["model_score"] = score_events_with_model(events_df)
+    events_df["model_confidence_pct"] = calibrated_confidence_pct(events_df, model_scores=events_df["model_score"])
+    sort_col = "model_score" if events_df["model_score"].notna().any() else "compatibility_score"
     
     top_events = (
         events_df
-        .sort_values("compatibility_score", ascending=False)
+        .sort_values(sort_col, ascending=False)
         .head(top_k)
     )
+
+    # Optional: explain learned ranker decisions (SHAP) for displayed rows only
+    try:
+        top_events = top_events.copy()
+        top_events["model_explanation"] = shap_explanations(
+            top_events,
+            feature_cols=[
+                "similarity",
+                "training_feasibility",
+                "volume_score",
+                "sport_match_score",
+                "location_score",
+                "difficulty_match_score",
+                "reliability_score",
+                "distance_fit_score",
+            ],
+            top_n=3,
+        )
+    except Exception:
+        top_events["model_explanation"] = ""
 
     cols = [
         "event_name",
@@ -680,9 +783,25 @@ def recommend_real_events_from_strava(
         "date",
         "location",
         "description",
+        "source_url",
+        "registration_url",
+        "reliability_score",
+        "distance_label",
+        "swim_km",
+        "bike_km",
+        "run_km",
+        "distance_fit_score",
+        "model_score",
+        "model_confidence_pct",
+        "model_explanation",
         "compatibility_score",
         "training_feasibility",      
         "agent_confidence",
+        "similarity",
+        "volume_score",
+        "sport_match_score",
+        "location_score",
+        "difficulty_match_score",
         "readiness",
         "why_recommended"
     ]

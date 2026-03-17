@@ -7,10 +7,23 @@ from datetime import date
 def _safe_parse_llm_json(text: str):
     try:
         text = re.sub(r"```json|```", "", text, flags=re.IGNORECASE).strip()
+        # Prefer parsing the whole string first (best case: pure JSON)
+        try:
+            return json.loads(text)
+        except Exception:
+            pass
+
+        # Fallback: extract the largest JSON object
         match = re.search(r"\{.*\}", text, re.DOTALL)
-        if not match:
-            return None
-        return json.loads(match.group())
+        if match:
+            return json.loads(match.group())
+
+        # Fallback: extract the largest JSON array
+        match = re.search(r"\[.*\]", text, re.DOTALL)
+        if match:
+            return json.loads(match.group())
+
+        return None
     except Exception as e:
         print("DEBUG: JSON parsing failed:", e)
         return None
@@ -44,7 +57,9 @@ JSON SCHEMA:
       "league": "",
       "date": "YYYY-MM-DD",
       "location": "",
-      "description": ""
+      "description": "",
+      "source_url": "",
+      "registration_url": ""
     }}
   ]
 }}
@@ -96,10 +111,20 @@ Rules:
         print("DEBUG LLM RAW OUTPUT:\n", raw)
 
         data = _safe_parse_llm_json(raw)
-        if not data or "events" not in data:
+        if not data:
             return None
 
-        df = pd.DataFrame(data["events"])
+        # Accept either {"events":[...]} or a bare list of events
+        events = None
+        if isinstance(data, dict):
+            events = data.get("events")
+        elif isinstance(data, list):
+            events = data
+
+        if not events:
+            return None
+
+        df = pd.DataFrame(events)
         if df.empty:
             return None
 
