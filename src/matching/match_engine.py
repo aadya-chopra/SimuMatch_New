@@ -1,24 +1,28 @@
 import numpy as np
 import pandas as pd
-from src.agents.llm_client import get_groq_client
-
-from src.agents.event_lookup_agent import event_lookup_agent
-from src.agents.compatibility_agent import dual_similarity_agent
-from src.agents.insight_agent import build_why_recommended, compute_readiness
-from src.matching.training_feasibility import compute_training_feasibility
-from src.matching.event_difficulty import estimate_event_difficulty
-from src.xai.why_recommended import build_why_recommended_v2
-
 from sklearn.metrics.pairwise import cosine_similarity
+
+from src.agents.compatibility_agent import dual_similarity_agent
+from src.agents.event_lookup_agent import event_lookup_agent
+from src.agents.insight_agent import build_why_recommended, compute_readiness
+from src.agents.llm_client import get_groq_client
 from src.api.thesportsdb_api import fetch_endurance_events
-from src.matching.ranker import (
-    compute_volume_score,
-    compute_sport_match_score,
-    compute_location_score,
-    compute_final_score
+from src.matching.event_difficulty import estimate_event_difficulty
+from src.matching.learned_ranker import (
+    calibrated_confidence_pct,
+    score_events_with_model,
 )
-from src.matching.learned_ranker import score_events_with_model, calibrated_confidence_pct
+from src.matching.ranker import (
+    compute_experience_difficulty_match,
+    compute_final_score,
+    compute_goal_match_score,
+    compute_location_score,
+    compute_sport_match_score,
+    compute_volume_score,
+)
+from src.matching.training_feasibility import compute_training_feasibility
 from src.xai.model_shap_explanations import shap_explanations
+from src.xai.why_recommended import build_why_recommended_v2
 
 EVENT_TRAINING_WEEKS = {
     "marathon": 16,
@@ -43,10 +47,15 @@ athlete_df["emb"] = list(ath_embeddings)
 event_df["emb"] = list(event_embeddings)
 
 from sentence_transformers import SentenceTransformer
+
 model = SentenceTransformer("sentence-transformers/paraphrase-MiniLM-L6-v2")
 
 import re
-def build_profile_text_from_strava(strava_df: pd.DataFrame, profile_row: pd.Series, display_name: str = None) -> str:
+
+
+def build_profile_text_from_strava(
+    strava_df: pd.DataFrame, profile_row: pd.Series, display_name: str = None
+) -> str:
     """
     Turn Strava + profile info into a single descriptive text string
     that we can embed with SentenceTransformer.
@@ -54,9 +63,9 @@ def build_profile_text_from_strava(strava_df: pd.DataFrame, profile_row: pd.Seri
 
     # ----- basic identity -----
     first_name = profile_row.get("first_name", "")
-    last_name  = profile_row.get("last_name", "")
-    gender     = profile_row.get("gender", "")
-    dob        = profile_row.get("date_of_birth", "")
+    last_name = profile_row.get("last_name", "")
+    gender = profile_row.get("gender", "")
+    dob = profile_row.get("date_of_birth", "")
 
     name = display_name or f"{first_name} {last_name}".strip()
 
@@ -70,28 +79,42 @@ def build_profile_text_from_strava(strava_df: pd.DataFrame, profile_row: pd.Seri
     if isinstance(gender, str) and gender:
         gender_text = gender.lower()
 
-    # ----- separate by sport type -----
-    runs  = strava_df[strava_df["type"] == "Run"]
-    rides = strava_df[strava_df["type"] == "Ride"]
-    swims = strava_df[strava_df["type"] == "Swim"]
+    # ----- separate by sport type (null-safe) ---------------------------------
+    _empty_act = pd.DataFrame(columns=["distance", "moving_time"])
 
-    def km(x): 
+    if strava_df is None or (hasattr(strava_df, "empty") and strava_df.empty):
+        runs = rides = swims = _empty_act
+    else:
+        runs = strava_df[strava_df["type"] == "Run"]
+        rides = strava_df[strava_df["type"] == "Ride"]
+        swims = strava_df[strava_df["type"] == "Swim"]
+
+    def km(x):
         return float(x) / 1000.0
 
     # Running stats
     run_km_total = km(runs["distance"].sum()) if not runs.empty else 0.0
-    run_km_long  = km(runs["distance"].max()) if not runs.empty else 0.0
+    run_km_long = km(runs["distance"].max()) if not runs.empty else 0.0
 
     # Cycling stats
     ride_km_total = km(rides["distance"].sum()) if not rides.empty else 0.0
-    ride_km_long  = km(rides["distance"].max()) if not rides.empty else 0.0
+    ride_km_long = km(rides["distance"].max()) if not rides.empty else 0.0
 
     # Swimming stats
     swim_km_total = km(swims["distance"].sum()) if not swims.empty else 0.0
-    swim_km_long  = km(swims["distance"].max()) if not swims.empty else 0.0
+    swim_km_long = km(swims["distance"].max()) if not swims.empty else 0.0
 
     # Overall training load (very rough)
-    total_hours = strava_df["moving_time"].sum() / 3600.0
+    _mt = (
+        strava_df["moving_time"]
+        if (
+            strava_df is not None
+            and not strava_df.empty
+            and "moving_time" in strava_df.columns
+        )
+        else pd.Series([], dtype=float)
+    )
+    total_hours = _mt.sum() / 3600.0
 
     # ----- infer primary sports -----
     primary_sports = []
@@ -139,8 +162,10 @@ def build_profile_text_from_strava(strava_df: pd.DataFrame, profile_row: pd.Seri
     profile_text = " | ".join(parts)
     return profile_text, primary_sports, gender_text
 
+
 # Decide which column is the name column
 NAME_COL = "name" if "name" in athlete_df.columns else "Name"
+
 
 # Clean names and precompute first / last name for robust matching
 def _split_first_last(full_name: str):
@@ -152,6 +177,7 @@ def _split_first_last(full_name: str):
         return None, None
     return tokens[0], tokens[-1]
 
+
 firsts = []
 lasts = []
 for n in athlete_df[NAME_COL].astype(str):
@@ -161,7 +187,6 @@ for n in athlete_df[NAME_COL].astype(str):
 
 athlete_df["_first_name"] = firsts
 athlete_df["_last_name"] = lasts
-
 
 
 def find_athlete_index(name: str):
@@ -184,13 +209,16 @@ def find_athlete_index(name: str):
 
     # Prepare query tokens
     import re
+
     cleaned = re.sub(r"[^a-z ]", " ", name)
     tokens = [t for t in cleaned.split() if t]
 
     # 2) first + last name match (best for cases like 'Usain Bolt')
     if len(tokens) >= 2:
         q_first, q_last = tokens[0], tokens[-1]
-        mask_fl = (athlete_df["_first_name"] == q_first) & (athlete_df["_last_name"] == q_last)
+        mask_fl = (athlete_df["_first_name"] == q_first) & (
+            athlete_df["_last_name"] == q_last
+        )
         fl_matches = athlete_df[mask_fl]
         if len(fl_matches) > 0:
             return fl_matches.index[0]
@@ -211,6 +239,8 @@ def find_athlete_index(name: str):
 
     # nothing reasonable found
     return None
+
+
 def is_participation_event(event_row):
     """
     Return True only for events where an athlete can participate,
@@ -230,10 +260,13 @@ def is_participation_event(event_row):
 
     return True
 
-def recommend_events_from_strava(strava_df: pd.DataFrame,
-                                 profile_row: pd.Series,
-                                 top_k: int = 5,
-                                 display_name: str = None):
+
+def recommend_events_from_strava(
+    strava_df: pd.DataFrame,
+    profile_row: pd.Series,
+    top_k: int = 5,
+    display_name: str = None,
+):
     """
     Recommend events for an external athlete (not in 120-year dataset)
     using Strava + profile data.
@@ -290,7 +323,11 @@ def recommend_events_from_strava(strava_df: pd.DataFrame,
     top_events["similarity"] = sims[top_indices]
 
     # Show nice columns
-    cols = [c for c in ["sport", "event", "event_sex", "similarity"] if c in top_events.columns]
+    cols = [
+        c
+        for c in ["sport", "event", "event_sex", "similarity"]
+        if c in top_events.columns
+    ]
     return top_events[cols].reset_index(drop=True)
 
 
@@ -308,6 +345,24 @@ def recommend_cross_sport_from_strava(
     Returns a DataFrame with columns:
       sport, event, event_sex, similarity
     """
+
+    # ── Null-guard: ensure strava_df is always a valid DataFrame ──────────────
+    if strava_df is None:
+        strava_df = pd.DataFrame(
+            columns=[
+                "id",
+                "type",
+                "distance",
+                "moving_time",
+                "total_elevation_gain",
+                "start_date",
+                "average_speed",
+                "max_speed",
+                "average_heartrate",
+                "max_heartrate",
+                "suffer_score",
+            ]
+        )
 
     # 1) Build profile text and embed (re-use existing function + model)
     profile_text, _, gender_text = build_profile_text_from_strava(
@@ -351,13 +406,18 @@ def recommend_cross_sport_from_strava(
         top_subset["similarity"] = sims[top_idx]
         top_subset["sport_rank"] = list(range(1, len(top_subset) + 1))
 
-        results.append(top_subset[["sport", "event", "event_sex", "sport_rank", "similarity"]])
+        results.append(
+            top_subset[["sport", "event", "event_sex", "sport_rank", "similarity"]]
+        )
 
     if not results:
-        return pd.DataFrame(columns=["sport", "event", "event_sex", "sport_rank", "similarity"])
+        return pd.DataFrame(
+            columns=["sport", "event", "event_sex", "sport_rank", "similarity"]
+        )
 
     # concat all sports results
     return pd.concat(results, ignore_index=True)
+
 
 def normalize_cross_sport_similarity(cross_sport_df: pd.DataFrame):
     """
@@ -386,6 +446,7 @@ def normalize_cross_sport_similarity(cross_sport_df: pd.DataFrame):
     df = df.sort_values("normalized_fit", ascending=False)
 
     return df.reset_index(drop=True)
+
 
 def explain_sport_recommendation(
     sport: str,
@@ -438,9 +499,11 @@ def explain_sport_recommendation(
 
     return " ".join(explanations)
 
+
 # -------------------------------------------------
 # Explainability helpers
 # -------------------------------------------------
+
 
 def build_why_recommended(row, primary_sports):
     sport = str(row.get("sport", "")).lower()
@@ -459,7 +522,9 @@ def build_why_recommended(row, primary_sports):
         reasons.append("Your multi-sport training makes you well-suited for triathlon.")
 
     if not reasons:
-        reasons.append("General endurance compatibility based on your activity profile.")
+        reasons.append(
+            "General endurance compatibility based on your activity profile."
+        )
 
     return " ".join(reasons)
 
@@ -471,13 +536,14 @@ def compute_readiness(score):
         return "Almost Ready – short training phase needed"
     else:
         return "Not Ready Yet – build more base fitness"
-    
+
+
 def compute_training_feasibility(event_sport, event_date, strava_df):
     try:
         event_date = pd.to_datetime(event_date)
     except:
         return 0.0
-    
+
     today = pd.Timestamp.today()
     weeks_available = max((event_date - today).days / 7, 0)
 
@@ -491,21 +557,19 @@ def compute_training_feasibility(event_sport, event_date, strava_df):
     feasibility = min((weeks_available / required_weeks) * volume_factor, 1.0)
     return round(feasibility, 2)
 
+
 def compute_agent_confidence(
-    similarity,
-    sport_match,
-    training_feasibility,
-    location_score
+    similarity, sport_match, training_feasibility, location_score
 ):
     confidence = (
-        0.35 * similarity +
-        0.25 * sport_match +
-        0.25 * training_feasibility +
-        0.15 * location_score
+        0.35 * similarity
+        + 0.25 * sport_match
+        + 0.25 * training_feasibility
+        + 0.15 * location_score
     )
     return round(confidence * 100, 1)
 
-    
+
 def filter_by_time_horizon(df, time_horizon):
     if df.empty or "date" not in df.columns:
         return df
@@ -531,11 +595,7 @@ def filter_by_time_horizon(df, time_horizon):
 
 
 def recommend_real_events_from_strava(
-    strava_df,
-    profile_row,
-    top_k=5,
-    display_name="User",
-    time_horizon="Any time"
+    strava_df, profile_row, top_k=5, display_name="User", time_horizon="Any time"
 ):
     """
     Recommend REAL upcoming endurance events using:
@@ -545,13 +605,29 @@ def recommend_real_events_from_strava(
     - XAI explanations
     """
 
+    # ── Null-guard: ensure strava_df is always a valid DataFrame ──────────────
+    if strava_df is None:
+        strava_df = pd.DataFrame(
+            columns=[
+                "id",
+                "type",
+                "distance",
+                "moving_time",
+                "total_elevation_gain",
+                "start_date",
+                "average_speed",
+                "max_speed",
+                "average_heartrate",
+                "max_heartrate",
+                "suffer_score",
+            ]
+        )
+
     # --------------------------------------------------
     # 1️⃣ Build athlete profile FIRST (FIX)
     # --------------------------------------------------
     profile_text, primary_sports, gender_text = build_profile_text_from_strava(
-        strava_df,
-        profile_row,
-        display_name
+        strava_df, profile_row, display_name
     )
 
     athlete_vector = model.encode([profile_text]).reshape(1, -1)
@@ -560,7 +636,6 @@ def recommend_real_events_from_strava(
     # 2️⃣ Agent: Fetch upcoming events (uses primary_sports)
     # --------------------------------------------------
     llm = get_groq_client()
-   
 
     events_df = event_lookup_agent(
         profile_row=profile_row,
@@ -569,15 +644,11 @@ def recommend_real_events_from_strava(
         location=profile_row.get("location"),
         location_mode=profile_row.get("location_mode"),
         time_horizon=time_horizon,
-        llm=llm
+        llm=llm,
     )
-
-
 
     if events_df.empty:
         return pd.DataFrame({"message": ["No endurance events found"]})
-    
-
 
     # --------------------------------------------------
     # 3️⃣ Prepare event text for embeddings
@@ -586,9 +657,11 @@ def recommend_real_events_from_strava(
         events_df["description"] = ""
 
     event_texts = (
-        events_df["event_name"].fillna("") + " " +
-        events_df["sport"].fillna("") + " " +
-        events_df["description"].fillna("")
+        events_df["event_name"].fillna("")
+        + " "
+        + events_df["sport"].fillna("")
+        + " "
+        + events_df["description"].fillna("")
     ).tolist()
 
     real_event_vectors = model.encode(event_texts)
@@ -600,7 +673,7 @@ def recommend_real_events_from_strava(
     _, sim_real = dual_similarity_agent(
         athlete_vector,
         np.zeros_like(athlete_vector),  # placeholder synthetic vector
-        real_event_vectors
+        real_event_vectors,
     )
 
     events_df["similarity"] = sim_real
@@ -616,6 +689,8 @@ def recommend_real_events_from_strava(
     location_scores = []
     difficulty_scores = []
     distance_fit_scores = []
+    goal_match_scores = []
+    experience_diff_scores = []
 
     # Athlete distance benchmarks (km) from Strava
     def _km(x):
@@ -624,10 +699,26 @@ def recommend_real_events_from_strava(
         except Exception:
             return 0.0
 
-    runs = strava_df[strava_df["type"] == "Run"] if strava_df is not None and not strava_df.empty else pd.DataFrame()
-    rides = strava_df[strava_df["type"] == "Ride"] if strava_df is not None and not strava_df.empty else pd.DataFrame()
-    swims = strava_df[strava_df["type"] == "Swim"] if strava_df is not None and not strava_df.empty else pd.DataFrame()
-    athlete_long_run_km = _km(runs["distance"].max()) if not runs.empty else float(profile_row.get("longest_distance", 0) or 0)
+    runs = (
+        strava_df[strava_df["type"] == "Run"]
+        if strava_df is not None and not strava_df.empty
+        else pd.DataFrame()
+    )
+    rides = (
+        strava_df[strava_df["type"] == "Ride"]
+        if strava_df is not None and not strava_df.empty
+        else pd.DataFrame()
+    )
+    swims = (
+        strava_df[strava_df["type"] == "Swim"]
+        if strava_df is not None and not strava_df.empty
+        else pd.DataFrame()
+    )
+    athlete_long_run_km = (
+        _km(runs["distance"].max())
+        if not runs.empty
+        else float(profile_row.get("longest_distance", 0) or 0)
+    )
     athlete_long_ride_km = _km(rides["distance"].max()) if not rides.empty else 0.0
     athlete_long_swim_km = _km(swims["distance"].max()) if not swims.empty else 0.0
 
@@ -672,24 +763,33 @@ def recommend_real_events_from_strava(
         volume_score = compute_volume_score(strava_df, row["sport"])
         sport_match = compute_sport_match_score(primary_sports, row["sport"])
         location_score = compute_location_score(
-            row.get("location"),
-            profile_row.get("location", None)
+            row.get("location"), profile_row.get("location", None)
         )
 
         training_feasibility = compute_training_feasibility(
-             row["sport"],
-             row["date"],
-             strava_df
+            row["sport"], row["date"], strava_df
         )
 
-        difficulty_score = 1 - abs(training_feasibility - estimate_event_difficulty(row))
+        difficulty_score = 1 - abs(
+            training_feasibility - estimate_event_difficulty(row)
+        )
         distance_fit_score = _distance_fit(row)
-        
+
+        goal_match = compute_goal_match_score(
+            row.to_dict(),
+            goal_event=str(profile_row.get("goal_event", "")),
+            primary_sport=str(profile_row.get("primary_sport", "")),
+        )
+        experience_diff = compute_experience_difficulty_match(
+            row.to_dict(),
+            experience_level=str(profile_row.get("experience_level", "Intermediate")),
+        )
+
         confidence = compute_agent_confidence(
             similarity=row["similarity"],
             sport_match=sport_match,
             training_feasibility=training_feasibility,
-            location_score=location_score
+            location_score=location_score,
         )
 
         training_scores.append(round(training_feasibility, 3))
@@ -699,20 +799,24 @@ def recommend_real_events_from_strava(
         location_scores.append(round(float(location_score), 3))
         difficulty_scores.append(round(float(difficulty_score), 3))
         distance_fit_scores.append(round(float(distance_fit_score), 3))
-    
-        final = (
-            0.30 * row["similarity"] +
-            0.20 * training_feasibility +
-            0.20 * sport_match +
-            0.15 * volume_score +
-            0.10 * difficulty_score +
-            0.03 * location_score +
-            0.02 * distance_fit_score
-        )
-        
-        final_scores.append(round(final, 4))
+        goal_match_scores.append(round(float(goal_match), 3))
+        experience_diff_scores.append(round(float(experience_diff), 3))
 
-       
+        # ── Rebalanced scoring weights ─────────────────────────────────────
+        # goal_match and distance_fit are now first-class signals so the
+        # recommendations reflect the athlete's actual target + current fitness.
+        final = (
+            0.20 * row["similarity"]  # embedding similarity
+            + 0.20 * training_feasibility  # can they prepare in time?
+            + 0.18 * goal_match  # does it match their stated goal?
+            + 0.15 * distance_fit_score  # is the distance appropriate?
+            + 0.12 * sport_match  # sport / discipline alignment
+            + 0.08 * difficulty_score  # event difficulty vs athlete level
+            + 0.05 * experience_diff  # experience-difficulty fit
+            + 0.02 * location_score  # location preference
+        )
+
+        final_scores.append(round(final, 4))
 
     events_df["training_feasibility"] = training_scores
     events_df["agent_confidence"] = confidence_scores
@@ -722,19 +826,15 @@ def recommend_real_events_from_strava(
     events_df["location_score"] = location_scores
     events_df["difficulty_match_score"] = difficulty_scores
     events_df["distance_fit_score"] = distance_fit_scores
+    events_df["goal_match_score"] = goal_match_scores
+    events_df["experience_diff_match"] = experience_diff_scores
 
     # --------------------------------------------------
     # 6️⃣ XAI layer
     # --------------------------------------------------
-    events_df["why_recommended"] = events_df.apply(
-        build_why_recommended_v2,
-        axis=1
-    )
+    events_df["why_recommended"] = events_df.apply(build_why_recommended_v2, axis=1)
 
-
-    events_df["readiness"] = events_df["compatibility_score"].apply(
-        compute_readiness
-    )
+    events_df["readiness"] = events_df["compatibility_score"].apply(compute_readiness)
 
     # --------------------------------------------------
     # 7️⃣ Return top-K results
@@ -747,14 +847,16 @@ def recommend_real_events_from_strava(
     # 7.5️⃣ Optional learned ranker (Step 2.5)
     # --------------------------------------------------
     events_df["model_score"] = score_events_with_model(events_df)
-    events_df["model_confidence_pct"] = calibrated_confidence_pct(events_df, model_scores=events_df["model_score"])
-    sort_col = "model_score" if events_df["model_score"].notna().any() else "compatibility_score"
-    
-    top_events = (
-        events_df
-        .sort_values(sort_col, ascending=False)
-        .head(top_k)
+    events_df["model_confidence_pct"] = calibrated_confidence_pct(
+        events_df, model_scores=events_df["model_score"]
     )
+    sort_col = (
+        "model_score"
+        if events_df["model_score"].notna().any()
+        else "compatibility_score"
+    )
+
+    top_events = events_df.sort_values(sort_col, ascending=False).head(top_k)
 
     # Optional: explain learned ranker decisions (SHAP) for displayed rows only
     try:
@@ -785,39 +887,44 @@ def recommend_real_events_from_strava(
         "description",
         "source_url",
         "registration_url",
+        "event_category",  # goal_event | stepping_stone | feeder_event
         "reliability_score",
         "distance_label",
         "swim_km",
         "bike_km",
         "run_km",
         "distance_fit_score",
+        "goal_match_score",  # how directly the event serves the stated goal
         "model_score",
         "model_confidence_pct",
         "model_explanation",
         "compatibility_score",
-        "training_feasibility",      
+        "training_feasibility",
         "agent_confidence",
         "similarity",
         "volume_score",
         "sport_match_score",
         "location_score",
         "difficulty_match_score",
+        "experience_diff_match",
         "readiness",
-        "why_recommended"
+        "why_recommended",
     ]
 
-    return top_events[cols].reset_index(drop=True)
-
-
-
+    # Safe selection: only return columns that actually exist in the DataFrame
+    safe_cols = [c for c in cols if c in top_events.columns]
+    return top_events[safe_cols].reset_index(drop=True)
 
 
 def recommend_events(name: str, top_k: int = 5):
     idx = find_athlete_index(name)
     if idx is None:
         return f"Athlete '{name}' not found."
-    
-    print("DEBUG matched athlete:", athlete_df.loc[idx, ["name", "Sport", "Sex"]].to_dict())
+
+    print(
+        "DEBUG matched athlete:",
+        athlete_df.loc[idx, ["name", "Sport", "Sex"]].to_dict(),
+    )
 
     athlete_row = athlete_df.loc[idx]
 
@@ -853,7 +960,9 @@ def recommend_events(name: str, top_k: int = 5):
     top_events = filtered.iloc[top_indices].copy()
     top_events["similarity"] = sims[top_indices]
 
-    return top_events[["sport", "event", "event_sex", "similarity"]].reset_index(drop=True)
+    return top_events[["sport", "event", "event_sex", "similarity"]].reset_index(
+        drop=True
+    )
 
 
 if __name__ == "__main__":

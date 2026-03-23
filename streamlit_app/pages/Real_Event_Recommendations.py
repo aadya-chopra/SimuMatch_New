@@ -1,16 +1,22 @@
+import os
+import sys
+from pathlib import Path
+from pathlib import Path as _Path
+
+import pandas as pd
 import streamlit as st
-from utils.load_data import load_profile, load_strava
-from src.matching.match_engine import recommend_real_events_from_strava
+from utils.load_data import load_or_synthesise_strava, load_profile
+
+from src.evaluation.confidence_metrics import brier_score, calibration_table
 from src.evaluation.labeling import append_labels, label_to_int
 from src.evaluation.ranking_metrics import evaluate_ranker
-from src.evaluation.confidence_metrics import brier_score, calibration_table
-from src.matching.learned_ranker import FEATURES as _FEATURES, score_events_with_model, calibrated_confidence_pct
-from src.evaluation.train_loop import train_ranker_from_labels, evaluate_from_labels
-import sys
-import os
-from pathlib import Path
-import pandas as pd
-from pathlib import Path as _Path
+from src.evaluation.train_loop import evaluate_from_labels, train_ranker_from_labels
+from src.matching.learned_ranker import FEATURES as _FEATURES
+from src.matching.learned_ranker import (
+    calibrated_confidence_pct,
+    score_events_with_model,
+)
+from src.matching.match_engine import recommend_real_events_from_strava
 
 # --------------------------------------------------
 # Path setup
@@ -32,7 +38,14 @@ if profile is None:
     st.warning("Please complete athlete onboarding first.")
     st.stop()
 
-strava = load_strava()
+strava, _strava_is_synthetic = load_or_synthesise_strava(profile)
+if _strava_is_synthetic:
+    st.info(
+        "📊 **Estimated training data** — No Strava file was found. "
+        "Event recommendations are based on your profile inputs. "
+        "For more accurate results, upload your Strava CSV on the **Athlete Profile** page.",
+        icon="ℹ️",
+    )
 
 # --------------------------------------------------
 # UI
@@ -49,21 +62,24 @@ time_horizon = st.selectbox(
         "Within 3 months",
         "Within 6 months",
         "Within 1 year",
-        "More than 1 year"
+        "More than 1 year",
     ],
-    index=2
+    index=2,
 )
 
 # --------------------------------------------------
 # Run recommendation engine
 # --------------------------------------------------
 
-events = recommend_real_events_from_strava(
-    strava_df=strava,
-    profile_row=profile,
-    display_name=profile["name"],
-    time_horizon=time_horizon
-)
+with st.spinner(
+    "🔍 Finding the best events for your profile… this may take 15–20 seconds"
+):
+    events = recommend_real_events_from_strava(
+        strava_df=strava,
+        profile_row=profile,
+        display_name=profile["name"],
+        time_horizon=time_horizon,
+    )
 
 # --------------------------------------------------
 # Safety checks
@@ -95,13 +111,17 @@ with st.expander("📊 Model diagnostics (from saved labels)", expanded=False):
     labels_path = _Path("data/labels/real_event_labels.csv")
     if labels_path.exists():
         lab = pd.read_csv(labels_path)
-        st.write(f"Rows: {len(lab)} | Unique profiles: {lab['profile_name'].nunique() if 'profile_name' in lab.columns else 'n/a'}")
+        st.write(
+            f"Rows: {len(lab)} | Unique profiles: {lab['profile_name'].nunique() if 'profile_name' in lab.columns else 'n/a'}"
+        )
         cols_diag = st.columns([1, 1, 2])
         with cols_diag[0]:
             if st.button("Train model now", type="primary"):
                 try:
                     info = train_ranker_from_labels(labels_path)
-                    st.success(f"Trained on {info['trained_rows']} rows. Saved: {info['model_path']}")
+                    st.success(
+                        f"Trained on {info['trained_rows']} rows. Saved: {info['model_path']}"
+                    )
                     st.rerun()
                 except Exception as e:
                     st.error(f"Training failed: {e}")
@@ -117,11 +137,26 @@ with st.expander("📊 Model diagnostics (from saved labels)", expanded=False):
             if rep:
                 st.write("Latest evaluation:")
                 st.json(rep)
-        if not lab.empty and {"label", "features_json", "profile_name", "time_horizon", "labeled_at_utc"}.issubset(lab.columns):
+        if not lab.empty and {
+            "label",
+            "features_json",
+            "profile_name",
+            "time_horizon",
+            "labeled_at_utc",
+        }.issubset(lab.columns):
             # Baseline evaluation from logged compatibility_score
             import json as _json
-            feats = lab["features_json"].apply(lambda s: _json.loads(s) if isinstance(s, str) and s.strip() else {})
-            lab["baseline_score"] = feats.apply(lambda d: float(d.get("compatibility_score", 0.0)) if d.get("compatibility_score") is not None else 0.0)
+
+            feats = lab["features_json"].apply(
+                lambda s: _json.loads(s) if isinstance(s, str) and s.strip() else {}
+            )
+            lab["baseline_score"] = feats.apply(
+                lambda d: (
+                    float(d.get("compatibility_score", 0.0))
+                    if d.get("compatibility_score") is not None
+                    else 0.0
+                )
+            )
             lab["query_id"] = (
                 lab["profile_name"].astype(str)
                 + "|"
@@ -129,12 +164,16 @@ with st.expander("📊 Model diagnostics (from saved labels)", expanded=False):
                 + "|"
                 + lab["labeled_at_utc"].astype(str).str.slice(0, 10)
             )
-            rep = evaluate_ranker(lab, query_col="query_id", label_col="label", score_col="baseline_score")
+            rep = evaluate_ranker(
+                lab, query_col="query_id", label_col="label", score_col="baseline_score"
+            )
             st.write(rep)
 
             # Confidence diagnostics (if model + calibrator exist)
             try:
-                lab_feats = lab["features_json"].apply(lambda s: _json.loads(s) if isinstance(s, str) and s.strip() else {})
+                lab_feats = lab["features_json"].apply(
+                    lambda s: _json.loads(s) if isinstance(s, str) and s.strip() else {}
+                )
                 for f in _FEATURES:
                     lab[f] = lab_feats.apply(lambda d: d.get(f, float("nan")))
                 lab[_FEATURES] = lab[_FEATURES].astype(float)
@@ -150,10 +189,16 @@ with st.expander("📊 Model diagnostics (from saved labels)", expanded=False):
                 if conf_pct.notna().any():
                     y_true = (lab["label"].astype(int) >= 1).astype(int).to_numpy()
                     y_prob = (conf_pct.to_numpy(dtype=float) / 100.0).astype(float)
-                    st.write(f"Brier score (lower is better): **{brier_score(y_true, y_prob):.4f}**")
-                    st.dataframe(pd.DataFrame(calibration_table(y_true, y_prob, n_bins=10)))
+                    st.write(
+                        f"Brier score (lower is better): **{brier_score(y_true, y_prob):.4f}**"
+                    )
+                    st.dataframe(
+                        pd.DataFrame(calibration_table(y_true, y_prob, n_bins=10))
+                    )
                 else:
-                    st.info("Confidence diagnostics unavailable (train model to generate calibrator).")
+                    st.info(
+                        "Confidence diagnostics unavailable (train model to generate calibrator)."
+                    )
             except Exception:
                 st.info("Confidence diagnostics unavailable.")
         else:
@@ -168,61 +213,121 @@ if "notes_map" not in st.session_state:
     st.session_state["notes_map"] = {}
 
 for _, row in events.iterrows():
+    # ── Event category badge ───────────────────────────────────────────────
+    cat = str(row.get("event_category", "")).lower().strip()
+    if cat == "goal_event":
+        st.success("🎯 **Goal Event** — directly matches your target")
+    elif cat == "stepping_stone":
+        st.info("🪜 **Stepping Stone** — shorter race to build toward your goal")
+    elif cat == "feeder_event":
+        st.warning(
+            "🏋️ **Feeder / Training Race** — builds fitness in a specific discipline"
+        )
 
     st.markdown(f"### 🏁 {row['event_name']}")
 
-    st.markdown(f"**Sport:** {row['sport']} | **League:** {row['league']}")
-    st.markdown(f"**Date:** {row['date']} | **Location:** {row['location']}")
+    col_a, col_b = st.columns(2)
+    with col_a:
+        st.markdown(f"**Sport:** {row['sport']}")
+        st.markdown(f"**Date:** {row['date']}")
+        readiness = row.get("readiness", "")
+        if readiness:
+            st.markdown(f"**Readiness:** {readiness}")
+    with col_b:
+        st.markdown(f"**League:** {row.get('league', '—')}")
+        st.markdown(f"**Location:** {row['location']}")
+        st.markdown(f"📍 Your location: {profile['location']}")
 
-    st.markdown(f"**Readiness:** {row['readiness']}")
-
-    confidence = row.get("agent_confidence", None)
-    
-    if confidence is not None:
-        st.markdown(f"🤖 Agent confidence: {confidence:.1f}%")
-    else:
-        st.markdown("🤖 Agent confidence: N/A")
-
-    reliability = row.get("reliability_score", None)
-    if reliability is not None:
-        st.markdown(f"✅ Event data reliability: {float(reliability) * 100:.0f}%")
-
-    st.markdown(f"**Why recommended:** {row['why_recommended']}")
-
-    if "description" in row:
-        st.markdown(f"📝 *{row['description']}*")
-
-    st.markdown(f"📈 Training feasibility score: {row['training_feasibility']:.2f}")
-
-    st.markdown(f"📍 Location match: {profile['location']}")
-
+    # ── Distance info ──────────────────────────────────────────────────────
     dist_label = row.get("distance_label", "")
     if isinstance(dist_label, str) and dist_label.strip():
-        st.markdown(f"📏 Distance: {dist_label}")
+        swim_km = row.get("swim_km", 0) or 0
+        bike_km = row.get("bike_km", 0) or 0
+        run_km = row.get("run_km", 0) or 0
+        dist_parts = []
+        if float(swim_km) > 0:
+            dist_parts.append(f"🏊 {swim_km} km swim")
+        if float(bike_km) > 0:
+            dist_parts.append(f"🚴 {bike_km} km bike")
+        if float(run_km) > 0:
+            dist_parts.append(f"🏃 {run_km} km run")
+        dist_str = " / ".join(dist_parts) if dist_parts else dist_label
+        st.markdown(f"📏 **Distance:** {dist_str}")
 
-    dist_fit = row.get("distance_fit_score", None)
-    if dist_fit is not None and str(dist_fit) != "nan":
-        st.caption(f"Distance fit: {float(dist_fit) * 100:.0f}%")
+    # ── Why recommended ────────────────────────────────────────────────────
+    why = row.get("why_recommended", "")
+    if why:
+        st.markdown(f"**Why recommended:** {why}")
 
-    model_score = row.get("model_score", None)
-    if model_score is not None and str(model_score) != "nan":
-        st.caption(f"Learned ranker score: {float(model_score):.4f}")
+    # ── Description ────────────────────────────────────────────────────────
+    description = row.get("description", "")
+    if isinstance(description, str) and description.strip():
+        st.markdown(f"📝 *{description}*")
 
-    model_conf = row.get("model_confidence_pct", None)
-    if model_conf is not None and str(model_conf) != "nan":
-        st.caption(f"Calibrated match confidence: {float(model_conf):.1f}%")
-        if 40.0 <= float(model_conf) <= 60.0:
-            st.caption("High value to label: model is uncertain (≈50%).")
+    # ── Score metrics row ──────────────────────────────────────────────────
+    met1, met2, met3, met4 = st.columns(4)
 
-    model_expl = row.get("model_explanation", "")
-    if isinstance(model_expl, str) and model_expl.strip():
-        with st.expander("🔎 Model explanation (why ranked high)", expanded=False):
-            st.write(model_expl)
+    with met1:
+        feas = row.get("training_feasibility", None)
+        if feas is not None:
+            st.metric("Training Feasibility", f"{float(feas):.0%}")
+
+    with met2:
+        dist_fit = row.get("distance_fit_score", None)
+        if dist_fit is not None and str(dist_fit) != "nan":
+            st.metric("Distance Fit", f"{float(dist_fit):.0%}")
+
+    with met3:
+        goal_sc = row.get("goal_match_score", None)
+        if goal_sc is not None and str(goal_sc) != "nan":
+            st.metric("Goal Match", f"{float(goal_sc):.0%}")
+
+    with met4:
+        confidence = row.get("agent_confidence", None)
+        if confidence is not None:
+            st.metric("Agent Confidence", f"{float(confidence):.0f}%")
+
+    # ── Advanced scores (collapsed) ────────────────────────────────────────
+    with st.expander("📊 Advanced scores", expanded=False):
+        adv1, adv2, adv3 = st.columns(3)
+        with adv1:
+            reliability = row.get("reliability_score", None)
+            if reliability is not None:
+                st.caption(f"Data reliability: {float(reliability) * 100:.0f}%")
+            model_score = row.get("model_score", None)
+            if model_score is not None and str(model_score) != "nan":
+                st.caption(f"Learned ranker score: {float(model_score):.4f}")
+        with adv2:
+            model_conf = row.get("model_confidence_pct", None)
+            if model_conf is not None and str(model_conf) != "nan":
+                st.caption(f"Calibrated confidence: {float(model_conf):.1f}%")
+                if 40.0 <= float(model_conf) <= 60.0:
+                    st.caption(
+                        "⚠️ Model is uncertain here — labelling this event is valuable."
+                    )
+        with adv3:
+            exp_diff = row.get("experience_diff_match", None)
+            if exp_diff is not None and str(exp_diff) != "nan":
+                st.caption(f"Experience–difficulty fit: {float(exp_diff):.0%}")
+
+        model_expl = row.get("model_explanation", "")
+        if isinstance(model_expl, str) and model_expl.strip():
+            st.write("🔎 **Model explanation (SHAP):**", model_expl)
+
+    # ── Registration link ──────────────────────────────────────────────────
+    reg_url = row.get("registration_url", "")
+    src_url = row.get("source_url", "")
+    if isinstance(reg_url, str) and reg_url.startswith("http"):
+        st.link_button("📝 Register", reg_url)
+    elif isinstance(src_url, str) and src_url.startswith("http"):
+        st.link_button("🔗 Event info", src_url)
 
     # ---------------------------------------------
     # Labeling UI (Step 2)
     # ---------------------------------------------
-    event_key = f"{row.get('event_name','')}|{row.get('date','')}|{row.get('location','')}"
+    event_key = (
+        f"{row.get('event_name', '')}|{row.get('date', '')}|{row.get('location', '')}"
+    )
     cols = st.columns([1, 2])
     with cols[0]:
         label_text = st.selectbox(
@@ -230,7 +335,9 @@ for _, row in events.iterrows():
             ["Unlabeled", "Great", "OK", "Bad"],
             key=f"label_{event_key}",
         )
-        st.session_state["label_map"][event_key] = label_to_int(label_text) if label_text != "Unlabeled" else None
+        st.session_state["label_map"][event_key] = (
+            label_to_int(label_text) if label_text != "Unlabeled" else None
+        )
     with cols[1]:
         note = st.text_input(
             "Notes (optional)",
@@ -250,7 +357,9 @@ if st.button("Save labels", type="primary"):
         profile=profile,
         time_horizon=time_horizon,
         events_df=events,
-        label_map={k: v for k, v in st.session_state["label_map"].items() if v is not None},
+        label_map={
+            k: v for k, v in st.session_state["label_map"].items() if v is not None
+        },
         notes_map=st.session_state["notes_map"],
     )
     if saved > 0:

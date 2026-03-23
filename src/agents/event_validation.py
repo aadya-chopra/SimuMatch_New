@@ -51,7 +51,9 @@ def _parse_location_parts(location: str) -> Tuple[str, str]:
     return "", parts[0]
 
 
-def _extract_distances_km(event_name: str, description: str, sport: str) -> Tuple[float, float, float, str]:
+def _extract_distances_km(
+    event_name: str, description: str, sport: str
+) -> Tuple[float, float, float, str]:
     """
     Best-effort distance extraction from free-text fields.
     Returns (swim_km, bike_km, run_km, distance_label).
@@ -61,7 +63,7 @@ def _extract_distances_km(event_name: str, description: str, sport: str) -> Tupl
     - For triathlon we try to parse patterns like "3.8km swim, 180km bike, 42.2km run".
     - For running we parse marathon/half keywords and/or "XX km" patterns.
     """
-    text = f"{_clean_str(event_name)} { _clean_str(description)}".lower()
+    text = f"{_clean_str(event_name)} {_clean_str(description)}".lower()
     sp = _clean_str(sport).lower()
 
     # Defaults
@@ -222,9 +224,22 @@ def normalize_validate_events_df(
     out = df.copy()
 
     # Ensure baseline columns exist
-    for col in ["event_name", "sport", "league", "date", "location", "description", "source_url", "registration_url"]:
+    for col in [
+        "event_name",
+        "sport",
+        "league",
+        "date",
+        "location",
+        "description",
+        "source_url",
+        "registration_url",
+    ]:
         if col not in out.columns:
             out[col] = ""
+
+    # Preserve event_category if present (tagged by LLM); default to empty string
+    if "event_category" not in out.columns:
+        out["event_category"] = ""
 
     # Normalize strings
     out["event_name"] = out["event_name"].map(_clean_str)
@@ -233,6 +248,23 @@ def normalize_validate_events_df(
     out["description"] = out["description"].map(_clean_str)
     out["source_url"] = out["source_url"].map(_clean_str)
     out["registration_url"] = out["registration_url"].map(_clean_str)
+
+    # Sanitise event_category — accept only known values; remap synonyms
+    _VALID_CATS = {"goal_event", "stepping_stone", "feeder_event"}
+
+    def _sanitise_cat(val) -> str:
+        v = _clean_str(val).lower()
+        if v in _VALID_CATS:
+            return v
+        if any(kw in v for kw in ["goal", "target", "main"]):
+            return "goal_event"
+        if any(kw in v for kw in ["step", "stone", "shorter", "warm"]):
+            return "stepping_stone"
+        if v:  # non-empty but unknown → treat as feeder
+            return "feeder_event"
+        return ""  # truly empty — left for downstream to handle
+
+    out["event_category"] = out["event_category"].apply(_sanitise_cat)
 
     # Normalize sport to your internal intent labels
     out["sport"] = out["sport"].map(_normalize_sport)
@@ -311,10 +343,13 @@ def normalize_validate_events_df(
         + (out["registration_url"].str.len() > 0).astype(int)
     )
     out = out.sort_values(["_dedupe_key", "_completeness"], ascending=[True, False])
-    out = out.drop_duplicates(subset=["_dedupe_key"], keep="first").reset_index(drop=True)
+    out = out.drop_duplicates(subset=["_dedupe_key"], keep="first").reset_index(
+        drop=True
+    )
 
     # Reliability score
     out["reliability_score"] = out.apply(_compute_reliability_score, axis=1)
 
-    return out.drop(columns=["_dedupe_key", "_completeness"], errors="ignore").reset_index(drop=True)
-
+    return out.drop(
+        columns=["_dedupe_key", "_completeness"], errors="ignore"
+    ).reset_index(drop=True)
