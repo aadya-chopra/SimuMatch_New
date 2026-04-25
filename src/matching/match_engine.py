@@ -850,9 +850,25 @@ def recommend_real_events_from_strava(
     events_df["model_confidence_pct"] = calibrated_confidence_pct(
         events_df, model_scores=events_df["model_score"]
     )
+
+    # Only let the learned ranker override heuristic scoring when it has been
+    # trained on enough labeled data to generalise (avoids noisy rankings from
+    # a handful of labels).
+    _MIN_TRAINING_ROWS = 10
+    _labels_path = "data/labels/real_event_labels.csv"
+    _has_enough_labels = False
+    try:
+        import os as _os
+
+        if _os.path.exists(_labels_path):
+            _ldf = pd.read_csv(_labels_path)
+            _has_enough_labels = int(_ldf["label"].notna().sum()) >= _MIN_TRAINING_ROWS
+    except Exception:
+        pass
+
     sort_col = (
         "model_score"
-        if events_df["model_score"].notna().any()
+        if (events_df["model_score"].notna().any() and _has_enough_labels)
         else "compatibility_score"
     )
 
@@ -872,6 +888,8 @@ def recommend_real_events_from_strava(
                 "difficulty_match_score",
                 "reliability_score",
                 "distance_fit_score",
+                "goal_match_score",
+                "experience_diff_match",
             ],
             top_n=3,
         )

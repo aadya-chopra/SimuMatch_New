@@ -10,10 +10,15 @@ from utils.load_data import load_or_synthesise_strava, load_profile
 from src.evaluation.confidence_metrics import brier_score, calibration_table
 from src.evaluation.labeling import append_labels, label_to_int
 from src.evaluation.ranking_metrics import evaluate_ranker
-from src.evaluation.train_loop import evaluate_from_labels, train_ranker_from_labels
+from src.evaluation.train_loop import (
+    MIN_TRAINING_ROWS,
+    evaluate_from_labels,
+    train_ranker_from_labels,
+)
 from src.matching.learned_ranker import FEATURES as _FEATURES
 from src.matching.learned_ranker import (
     calibrated_confidence_pct,
+    clear_model_cache,
     score_events_with_model,
 )
 from src.matching.match_engine import recommend_real_events_from_strava
@@ -119,6 +124,7 @@ with st.expander("📊 Model diagnostics (from saved labels)", expanded=False):
             if st.button("Train model now", type="primary"):
                 try:
                     info = train_ranker_from_labels(labels_path)
+                    clear_model_cache()
                     st.success(
                         f"Trained on {info['trained_rows']} rows. Saved: {info['model_path']}"
                     )
@@ -353,6 +359,7 @@ for _, row in events.iterrows():
 # Persist labels
 # ---------------------------------------------
 if st.button("Save labels", type="primary"):
+    labels_path = _Path("data/labels/real_event_labels.csv")
     saved = append_labels(
         profile=profile,
         time_horizon=time_horizon,
@@ -363,6 +370,37 @@ if st.button("Save labels", type="primary"):
         notes_map=st.session_state["notes_map"],
     )
     if saved > 0:
-        st.success(f"Saved {saved} label(s) to data/labels/real_event_labels.csv")
+        st.success(f"✅ Saved {saved} label(s) to `real_event_labels.csv`")
+        # Count total labeled rows to decide whether to auto-retrain
+        try:
+            _lab = pd.read_csv(labels_path)
+            total_labeled = int(_lab["label"].notna().sum())
+        except Exception:
+            total_labeled = saved
+
+        if total_labeled >= MIN_TRAINING_ROWS:
+            with st.spinner(
+                "🔄 Re-training ranking model with your updated preferences…"
+            ):
+                try:
+                    info = train_ranker_from_labels(labels_path)
+                    clear_model_cache()
+                    st.success(
+                        f"🎯 Model updated ({info['trained_rows']} labeled rows across "
+                        f"{info['trained_queries']} query group(s)). "
+                        "Your preferences will be reflected in the next recommendation run."
+                    )
+                except Exception as _e:
+                    st.warning(
+                        f"Labels saved, but model training failed: {_e}. "
+                        "You can retrain manually from the diagnostics panel above."
+                    )
+        else:
+            remaining = MIN_TRAINING_ROWS - total_labeled
+            st.info(
+                f"📊 {total_labeled}/{MIN_TRAINING_ROWS} labels collected. "
+                f"Label {remaining} more event(s) to activate the personalised ranking model. "
+                "Until then, recommendations use the built-in heuristic scorer."
+            )
     else:
         st.info("No labels selected yet.")

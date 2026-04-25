@@ -28,6 +28,8 @@ FEATURES: List[str] = [
     "difficulty_match_score",
     "reliability_score",
     "distance_fit_score",
+    "goal_match_score",
+    "experience_diff_match",
 ]
 
 
@@ -86,6 +88,12 @@ def _load_calibrator(calibrator_path: str) -> Optional[object]:
         return None
 
 
+def clear_model_cache() -> None:
+    """Invalidate in-process model and calibrator caches so the next call reloads from disk."""
+    _load_booster.cache_clear()
+    _load_calibrator.cache_clear()
+
+
 def calibrated_confidence_pct(
     events_df: pd.DataFrame,
     *,
@@ -116,4 +124,3 @@ def calibrated_confidence_pct(
         return pd.Series((probs * 100.0).astype(float), index=events_df.index)
     except Exception:
         return pd.Series([np.nan] * len(events_df), index=events_df.index)
-

@@ -29,6 +29,8 @@ FEATURES = [
     "difficulty_match_score",
     "reliability_score",
     "distance_fit_score",
+    "goal_match_score",
+    "experience_diff_match",
 ]
 
 CALIBRATOR_PATH = MODEL_DIR / "real_event_confidence_calibrator.joblib"

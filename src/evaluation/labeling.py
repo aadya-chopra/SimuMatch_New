@@ -9,7 +9,6 @@ from typing import Dict, Optional
 
 import pandas as pd
 
-
 LABEL_DIR = Path("data/labels")
 LABEL_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -94,7 +93,7 @@ def append_labels(
         if label_int is None:
             continue
 
-        features = _extract_features(row)
+        features = _extract_features(row, profile=profile)
         rec = LabelRecord(
             labeled_at_utc=_utc_now_iso(),
             profile_name=str(profile.get("name", "")),
@@ -114,7 +113,9 @@ def append_labels(
     if not records:
         return 0
 
-    pd.DataFrame.from_records(records).to_csv(labels_path, mode="a", header=False, index=False)
+    pd.DataFrame.from_records(records).to_csv(
+        labels_path, mode="a", header=False, index=False
+    )
     return len(records)
 
 
@@ -125,7 +126,7 @@ def _event_key(row: pd.Series) -> str:
     return f"{name}|{date_s}|{loc}"
 
 
-def _extract_features(row: pd.Series) -> Dict:
+def _extract_features(row: pd.Series, profile: Optional[Dict] = None) -> Dict:
     keep = [
         "similarity",
         "training_feasibility",
@@ -137,6 +138,8 @@ def _extract_features(row: pd.Series) -> Dict:
         "difficulty_match_score",
         "reliability_score",
         "distance_fit_score",
+        "goal_match_score",
+        "experience_diff_match",
     ]
     out = {}
     for k in keep:
@@ -151,5 +154,8 @@ def _extract_features(row: pd.Series) -> Dict:
                 out[k] = float(v)
             except Exception:
                 out[k] = str(v)
+    if profile is not None:
+        out["_pref_goal_event"] = str(profile.get("goal_event", ""))
+        out["_pref_experience_level"] = str(profile.get("experience_level", ""))
+        out["_pref_primary_sport"] = str(profile.get("primary_sport", ""))
     return out
-
