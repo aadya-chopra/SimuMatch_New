@@ -14,7 +14,6 @@ except Exception:  # pragma: no cover
 
 import joblib
 
-
 DEFAULT_MODEL_PATH = Path("models/real_event_ranker.txt")
 DEFAULT_CALIBRATOR_PATH = Path("models/real_event_confidence_calibrator.joblib")
 
@@ -28,6 +27,8 @@ FEATURES: List[str] = [
     "difficulty_match_score",
     "reliability_score",
     "distance_fit_score",
+    "goal_match_score",  # how directly the event serves the stated goal
+    "experience_diff_match",  # experience level vs event difficulty fit
 ]
 
 
@@ -55,7 +56,10 @@ def score_events_with_model(
     """
     booster = _load_booster(str(model_path))
     if booster is None or events_df is None or events_df.empty:
-        return pd.Series([np.nan] * (0 if events_df is None else len(events_df)), index=getattr(events_df, "index", None))
+        return pd.Series(
+            [np.nan] * (0 if events_df is None else len(events_df)),
+            index=getattr(events_df, "index", None),
+        )
 
     X = events_df.copy()
     for f in FEATURES:
@@ -116,4 +120,3 @@ def calibrated_confidence_pct(
         return pd.Series((probs * 100.0).astype(float), index=events_df.index)
     except Exception:
         return pd.Series([np.nan] * len(events_df), index=events_df.index)
-

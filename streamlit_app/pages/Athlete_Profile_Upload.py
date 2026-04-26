@@ -18,7 +18,12 @@ for p in (SRC_PATH, ROOT, STREAMLIT_ROOT):
     if p not in sys.path:
         sys.path.insert(0, p)
 
-from utils.load_data import load_profile, load_strava
+from utils.load_data import (
+    get_strava_owner,
+    load_profile,
+    load_strava,
+    save_strava_owner,
+)
 
 # ── Page config ───────────────────────────────────────────────────────────────
 st.set_page_config(
@@ -165,28 +170,54 @@ with st.form("athlete_profile_form", clear_on_submit=False):
     col_goal, col_gdist, col_timeline = st.columns(3)
     with col_goal:
         goal_event = st.selectbox(
-            "Target Event Type",
+            "🎯 Target Event Type",
             [
-                "Half Ironman",
-                "Ironman",
+                # ── Triathlon ──────────────────────────────
+                "Ironman (Full)",
+                "Half Ironman (70.3)",
                 "Olympic Triathlon",
                 "Sprint Triathlon",
-                "Marathon",
-                "Half Marathon",
-                "Ultra Endurance",
+                # ── Running ───────────────────────────────
+                "Marathon (42.2 km)",
+                "Half Marathon (21.1 km)",
+                "10K Run",
+                "5K Run",
+                "Ultra Endurance (50 km+)",
+                # ── Swimming ──────────────────────────────
+                "Open Water Swim – 1.5 km",
+                "Open Water Swim – 3 km",
+                "Open Water Swim – 5 km",
+                "Open Water Swim – 10 km",
+                # ── Cycling ───────────────────────────────
+                "Gran Fondo / Century Ride",
+                # ── Other ─────────────────────────────────
                 "Other",
             ],
         )
     with col_gdist:
         goal_distance = st.selectbox(
-            "Target Race Distance",
+            "📏 Target Race Distance",
             [
-                "Ironman 70.3",
-                "Ironman",
-                "Olympic Triathlon",
-                "Sprint Triathlon",
-                "Marathon",
-                "Half Marathon",
+                # ── Triathlon ──────────────────────────────
+                "Ironman (3.8 km swim / 180 km bike / 42.2 km run)",
+                "Ironman 70.3 (1.9 km / 90 km / 21.1 km)",
+                "Olympic Triathlon (1.5 km / 40 km / 10 km)",
+                "Sprint Triathlon (0.75 km / 20 km / 5 km)",
+                # ── Running ───────────────────────────────
+                "Marathon (42.2 km)",
+                "Half Marathon (21.1 km)",
+                "10 km",
+                "5 km",
+                "Ultra (50 km+)",
+                # ── Swimming ──────────────────────────────
+                "Open Water 1.5 km",
+                "Open Water 3 km",
+                "Open Water 5 km",
+                "Open Water 10 km",
+                # ── Cycling ───────────────────────────────
+                "Gran Fondo / Century Ride (100+ km)",
+                # ── Other ─────────────────────────────────
+                "Other",
             ],
         )
     with col_timeline:
@@ -279,7 +310,35 @@ _strava_exists = os.path.exists(_strava_path) and os.path.getsize(_strava_path) 
 if _strava_exists:
     try:
         _n_acts = len(pd.read_csv(_strava_path))
-        st.success(f"✅ Real Strava data on file — **{_n_acts} activities** loaded.")
+        # Check if the Strava file belongs to the current profile
+        _current_strava_owner = get_strava_owner()
+        _current_profile_name = ""
+        try:
+            _cp = load_profile()
+            if _cp is not None:
+                _current_profile_name = str(_cp.get("name", "")).strip().lower()
+        except Exception:
+            pass
+
+        if _current_strava_owner is None:
+            st.warning(
+                f"⚠️ **{_n_acts} activities** found in the Strava file, but "
+                "they appear to be **pre-loaded sample data** not belonging to any saved profile. "
+                "SimuMatch will generate training estimates from your profile instead. "
+                "Upload your own Strava export below to use real data.",
+                icon="⚠️",
+            )
+        elif _current_strava_owner.strip().lower() != _current_profile_name:
+            st.warning(
+                f"⚠️ The Strava file on disk was uploaded by **{_current_strava_owner}**, "
+                f"not the current profile. SimuMatch will use profile-based estimates. "
+                "Upload your own Strava export below.",
+                icon="⚠️",
+            )
+        else:
+            st.success(
+                f"✅ Real Strava data on file — **{_n_acts} activities** loaded."
+            )
     except Exception:
         st.success("✅ Strava data file found.")
 else:
@@ -368,6 +427,14 @@ Extra columns are kept but optional.
                 os.makedirs("data/user_input", exist_ok=True)
                 df_upload.to_csv(_strava_path, index=False)
 
+                # Record ownership so other pages only use this file for the right athlete
+                try:
+                    _current_profile = load_profile()
+                    if _current_profile is not None:
+                        save_strava_owner(str(_current_profile.get("name", "")).strip())
+                except Exception:
+                    pass
+
                 _n = len(df_upload)
                 _breakdown = df_upload["type"].value_counts().head(5)
                 _bd_str = ", ".join(f"{v} {k}" for k, v in _breakdown.items())
@@ -390,6 +457,15 @@ Extra columns are kept but optional.
         ):
             try:
                 os.remove(_strava_path)
+                # Clear ownership metadata
+                _owner_path = os.path.join(
+                    os.path.abspath(os.path.join(os.path.dirname(__file__), "../..")),
+                    "data",
+                    "user_input",
+                    "strava_owner.json",
+                )
+                if os.path.exists(_owner_path):
+                    os.remove(_owner_path)
                 st.success(
                     "Strava data removed. SimuMatch will now use profile estimates."
                 )
@@ -441,6 +517,7 @@ else:
     <span class="stat-pill">🎯 {p_goal}</span>
     <span class="stat-pill">⏳ {p_timeline}</span>
     <span class="stat-pill">📍 {p_loc}</span>
+    <span class="stat-pill">🎯 {profile.get("goal_distance", "—")}</span>
 </div>
 """,
         unsafe_allow_html=True,
@@ -452,6 +529,11 @@ else:
     mc2.metric("⏱️ Weekly Hours", f"{p_hrs} h/wk")
     mc3.metric("📏 Longest Session", f"{p_longest} km")
     mc4.metric("🌍 Location Mode", str(profile.get("location_mode", "—")))
+
+    # ── Goal distance display ─────────────────────────────────────────────────
+    p_goal_dist = profile.get("goal_distance", "—") or "—"
+    if p_goal_dist and p_goal_dist != "—":
+        st.markdown(f"**📏 Target Race Distance:** {p_goal_dist}")
 
     # ── Discipline experience bars ────────────────────────────────────────────
     if any(

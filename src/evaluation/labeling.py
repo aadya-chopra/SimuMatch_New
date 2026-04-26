@@ -9,8 +9,9 @@ from typing import Dict, Optional
 
 import pandas as pd
 
-
-LABEL_DIR = Path("data/labels")
+# Resolve absolute path relative to this file: src/evaluation/labeling.py
+# → go up 3 levels to project root → data/labels
+LABEL_DIR = Path(__file__).resolve().parent.parent.parent / "data" / "labels"
 LABEL_DIR.mkdir(parents=True, exist_ok=True)
 
 
@@ -39,6 +40,11 @@ def label_to_int(label_text: str) -> Optional[int]:
     return mapping.get(label_text)
 
 
+def get_labels_path() -> Path:
+    """Return the absolute path to the labels CSV file."""
+    return LABEL_DIR / "real_event_labels.csv"
+
+
 def ensure_label_store(path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     if not path.exists():
@@ -63,7 +69,7 @@ def ensure_label_store(path: Path) -> None:
 
 def append_labels(
     *,
-    labels_csv_path: str | os.PathLike = LABEL_DIR / "real_event_labels.csv",
+    labels_csv_path: str | os.PathLike = None,
     profile: Dict,
     time_horizon: str,
     events_df: pd.DataFrame,
@@ -76,6 +82,9 @@ def append_labels(
     label_map key: event_key (constructed in Streamlit) -> int label
     notes_map key: event_key -> free text
     """
+    if labels_csv_path is None:
+        labels_csv_path = get_labels_path()
+
     labels_path = Path(labels_csv_path)
     ensure_label_store(labels_path)
 
@@ -114,7 +123,9 @@ def append_labels(
     if not records:
         return 0
 
-    pd.DataFrame.from_records(records).to_csv(labels_path, mode="a", header=False, index=False)
+    pd.DataFrame.from_records(records).to_csv(
+        labels_path, mode="a", header=False, index=False
+    )
     return len(records)
 
 
@@ -137,6 +148,8 @@ def _extract_features(row: pd.Series) -> Dict:
         "difficulty_match_score",
         "reliability_score",
         "distance_fit_score",
+        "goal_match_score",  # NEW
+        "experience_diff_match",  # NEW
     ]
     out = {}
     for k in keep:
@@ -146,10 +159,8 @@ def _extract_features(row: pd.Series) -> Dict:
         elif v is None:
             out[k] = None
         else:
-            # e.g. numpy scalar / pandas types
             try:
                 out[k] = float(v)
             except Exception:
                 out[k] = str(v)
     return out
-

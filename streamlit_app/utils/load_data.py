@@ -10,8 +10,10 @@ generate_synthetic_strava()     – build synthetic activities from profile fiel
 load_or_synthesise_strava()     – load real data OR fall back to synthetic
 """
 
+import json
 import os
 import sys
+from typing import Optional
 
 import numpy as np
 import pandas as pd
@@ -46,8 +48,33 @@ _STRAVA_COLS = [
     "updated_at",
 ]
 
+# Path to the strava ownership metadata file
+_STRAVA_OWNER_JSON = os.path.join(ROOT, "data", "user_input", "strava_owner.json")
+
 
 # ── Existing loaders ───────────────────────────────────────────────────────────
+
+
+def get_strava_owner() -> Optional[str]:
+    """
+    Return the profile name of the athlete who uploaded the current Strava file.
+    Returns None if no ownership metadata exists (e.g. pre-loaded / factory data).
+    """
+    if not os.path.exists(_STRAVA_OWNER_JSON):
+        return None
+    try:
+        with open(_STRAVA_OWNER_JSON, encoding="utf-8") as f:
+            data = json.load(f)
+        return data.get("profile_name")
+    except Exception:
+        return None
+
+
+def save_strava_owner(profile_name: str) -> None:
+    """Persist the name of the athlete who owns the current Strava file."""
+    os.makedirs(os.path.dirname(_STRAVA_OWNER_JSON), exist_ok=True)
+    with open(_STRAVA_OWNER_JSON, "w", encoding="utf-8") as f:
+        json.dump({"profile_name": profile_name}, f)
 
 
 def load_strava() -> pd.DataFrame:
@@ -221,15 +248,25 @@ def load_or_synthesise_strava(profile_row=None):
       2. Synthetic data from ``profile_row`` (if provided)
       3. Empty DataFrame with correct columns (last resort)
     """
-    # 1. Try real file
+    # 1. Try real file — but ONLY if it was uploaded by the current user
     path = "data/user_input/strava_activities_rows.csv"
     if os.path.exists(path) and os.path.getsize(path) > 0:
-        try:
-            df = pd.read_csv(path)
-            if not df.empty:
-                return df, False
-        except Exception:
-            pass
+        current_name = (
+            str(profile_row.get("name", "")).strip().lower()
+            if profile_row is not None
+            else ""
+        )
+        owner = get_strava_owner()
+        # Only use the stored file when ownership can be verified for this user.
+        # If owner is None the file is pre-loaded factory data → skip it.
+        if owner is not None and owner.strip().lower() == current_name:
+            try:
+                df = pd.read_csv(path)
+                if not df.empty:
+                    return df, False
+            except Exception:
+                pass
+        # else: ownership mismatch or no metadata → fall through to synthetic
 
     # 2. Synthesise from profile
     if profile_row is not None:

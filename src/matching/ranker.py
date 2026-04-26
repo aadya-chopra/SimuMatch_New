@@ -100,6 +100,7 @@ def compute_goal_match_score(event_row, goal_event: str, primary_sport: str) -> 
 
     # ── Direct keyword match against athlete's goal ──────────────────────────
     GOAL_KEYWORDS = {
+        # Existing triathlon / running entries (keep as-is)
         "ironman": [" ironman", "full ironman", "im kona", "im hawaii"],
         "half ironman": ["70.3", "half ironman", "ironman 70.3"],
         "olympic triathlon": ["olympic triathlon", "olympic distance triathlon"],
@@ -107,6 +108,29 @@ def compute_goal_match_score(event_row, goal_event: str, primary_sport: str) -> 
         "marathon": ["marathon"],
         "half marathon": ["half marathon", "21.1 km", "21.1km"],
         "ultra endurance": ["ultra", "100 km", "100km", "century ironman"],
+        # New: pure running
+        "10k run": ["10k", "10 km", "10km", "10,000m"],
+        "5k run": ["5k", "5 km", "5km", "parkrun", "fun run"],
+        # New: open water swimming
+        "open water swim": ["open water", "open-water", "ow swim"],
+        "open water swim – 1.5 km": [
+            "1.5 km swim",
+            "1500m swim",
+            "1.5km swim",
+            "olympic swim",
+        ],
+        "open water swim – 3 km": ["3 km swim", "3km swim", "3 km open"],
+        "open water swim – 5 km": ["5 km swim", "5km swim", "5 km open"],
+        "open water swim – 10 km": ["10 km swim", "10km swim", "marathon swim"],
+        # New: cycling
+        "gran fondo": ["gran fondo", "granfondo", "sportive", "century ride"],
+        "century ride": ["century ride", "gran fondo", "100 mile", "160 km"],
+        "gran fondo / century ride": [
+            "gran fondo",
+            "granfondo",
+            "century ride",
+            "sportive",
+        ],
     }
 
     for goal_key, keywords in GOAL_KEYWORDS.items():
@@ -123,6 +147,7 @@ def compute_goal_match_score(event_row, goal_event: str, primary_sport: str) -> 
 
     # ── Feeder: individual discipline races useful for the goal ──────────────
     FEEDER_MAP = {
+        # Existing entries (keep as-is)
         "ironman": ["running", "cycling", "swimming"],
         "half ironman": ["running", "cycling", "swimming"],
         "olympic triathlon": ["running", "cycling", "swimming"],
@@ -130,6 +155,19 @@ def compute_goal_match_score(event_row, goal_event: str, primary_sport: str) -> 
         "marathon": ["running"],
         "half marathon": ["running"],
         "ultra endurance": ["running", "cycling"],
+        # New: pure running goals → running feeder events
+        "10k run": ["running"],
+        "5k run": ["running"],
+        # New: swimming goals → swimming feeder events
+        "open water swim": ["swimming"],
+        "open water swim – 1.5 km": ["swimming"],
+        "open water swim – 3 km": ["swimming"],
+        "open water swim – 5 km": ["swimming"],
+        "open water swim – 10 km": ["swimming"],
+        # New: cycling goals → cycling feeder events
+        "gran fondo": ["cycling"],
+        "century ride": ["cycling"],
+        "gran fondo / century ride": ["cycling"],
     }
 
     for goal_key, feeders in FEEDER_MAP.items():

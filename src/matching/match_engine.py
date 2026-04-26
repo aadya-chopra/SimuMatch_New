@@ -34,17 +34,20 @@ EVENT_TRAINING_WEEKS = {
     "ironman": 40,
 }
 
-# Load processed data
-athlete_df = pd.read_csv("data/processed/athletes_with_embeddings.csv")
-event_df = pd.read_csv("data/processed/events_with_embeddings.csv")
-
-# Load embeddings
-ath_embeddings = np.load("data/athlete_vectors.npy", allow_pickle=True)
-event_embeddings = np.load("data/event_vectors.npy", allow_pickle=True)
-
-# Attach embeddings to dataframes (aligned by row order)
-athlete_df["emb"] = list(ath_embeddings)
-event_df["emb"] = list(event_embeddings)
+# Load processed data (graceful fallback if files are missing)
+try:
+    athlete_df = pd.read_csv("data/processed/athletes_with_embeddings.csv")
+    event_df = pd.read_csv("data/processed/events_with_embeddings.csv")
+    ath_embeddings = np.load("data/athlete_vectors.npy", allow_pickle=True)
+    event_embeddings = np.load("data/event_vectors.npy", allow_pickle=True)
+    athlete_df["emb"] = list(ath_embeddings)
+    event_df["emb"] = list(event_embeddings)
+except Exception as _e:
+    print(
+        f"[match_engine] Processed data files not found — using empty DataFrames. ({_e})"
+    )
+    athlete_df = pd.DataFrame()
+    event_df = pd.DataFrame()
 
 from sentence_transformers import SentenceTransformer
 
@@ -157,6 +160,21 @@ def build_profile_text_from_strava(
         parts.append(f"longest swim {swim_km_long:.1f} km")
 
     parts.append(f"approximate total training time {total_hours:.1f} hours")
+
+    # ── Profile enrichment: include goal and experience context ───────────────
+    goal_event = str(profile_row.get("goal_event", "") or "").strip()
+    experience_level = str(profile_row.get("experience_level", "") or "").strip()
+    p_sport = str(profile_row.get("primary_sport", "") or "").strip()
+    goal_distance = str(profile_row.get("goal_distance", "") or "").strip()
+
+    if goal_event and goal_event.lower() not in ("other", "none", ""):
+        parts.append(f"training for {goal_event}")
+    if goal_distance and goal_distance.lower() not in ("other", "none", ""):
+        parts.append(f"target distance {goal_distance}")
+    if experience_level:
+        parts.append(f"{experience_level.lower()} level athlete")
+    if p_sport and not any(p_sport.lower() in sp for sp in primary_sports):
+        parts.append(f"primary discipline {p_sport.lower()}")
 
     # Final text (this is what we embed)
     profile_text = " | ".join(parts)
@@ -802,17 +820,18 @@ def recommend_real_events_from_strava(
         goal_match_scores.append(round(float(goal_match), 3))
         experience_diff_scores.append(round(float(experience_diff), 3))
 
-        # ── Rebalanced scoring weights ─────────────────────────────────────
+        # ── Rebalanced scoring weights (goal_match is primary signal) ──────────────
         # goal_match and distance_fit are now first-class signals so the
         # recommendations reflect the athlete's actual target + current fitness.
         final = (
-            0.20 * row["similarity"]  # embedding similarity
+            0.25 * goal_match  # athlete's explicit goal is primary signal
             + 0.20 * training_feasibility  # can they prepare in time?
-            + 0.18 * goal_match  # does it match their stated goal?
-            + 0.15 * distance_fit_score  # is the distance appropriate?
-            + 0.12 * sport_match  # sport / discipline alignment
-            + 0.08 * difficulty_score  # event difficulty vs athlete level
-            + 0.05 * experience_diff  # experience-difficulty fit
+            + 0.18
+            * distance_fit_score  # is the distance appropriate for training level?
+            + 0.15 * row["similarity"]  # semantic embedding match
+            + 0.10 * sport_match  # sport / discipline alignment
+            + 0.07 * experience_diff  # experience-difficulty fit
+            + 0.03 * difficulty_score  # event difficulty vs training readiness
             + 0.02 * location_score  # location preference
         )
 

@@ -1,7 +1,7 @@
+import json as _json
 import os
 import sys
 from pathlib import Path
-from pathlib import Path as _Path
 
 import pandas as pd
 import streamlit as st
@@ -55,31 +55,62 @@ st.title("🌍 Real Event Recommendations")
 
 st.subheader("⏳ Participation Timeline")
 
-time_horizon = st.selectbox(
-    "When do you want to participate?",
-    [
-        "Any time",
-        "Within 3 months",
-        "Within 6 months",
-        "Within 1 year",
-        "More than 1 year",
-    ],
-    index=2,
+col_sel, col_btn = st.columns([3, 1])
+with col_sel:
+    time_horizon = st.selectbox(
+        "When do you want to participate?",
+        [
+            "Any time",
+            "Within 3 months",
+            "Within 6 months",
+            "Within 1 year",
+            "More than 1 year",
+        ],
+        index=2,
+    )
+with col_btn:
+    # Vertical spacer so the button aligns with the selectbox
+    st.write("")
+    if st.button("🔄 Refresh recommendations"):
+        st.session_state.pop("rec_events", None)
+        st.session_state.pop("rec_cache_key", None)
+
+# --------------------------------------------------
+# Session-state caching for events
+# --------------------------------------------------
+
+cache_key = (
+    f"{profile.get('name', '')}|"
+    f"{profile.get('primary_sport', '')}|"
+    f"{profile.get('goal_event', '')}|"
+    f"{time_horizon}"
 )
 
-# --------------------------------------------------
-# Run recommendation engine
-# --------------------------------------------------
+# If the profile or time_horizon genuinely changed (not a manual refresh),
+# invalidate the cached events AND reset the label / notes maps so that
+# widget keys built from the old event list don't collide with the new one.
+prev_cache_key = st.session_state.get("rec_cache_key")
+if prev_cache_key is not None and prev_cache_key != cache_key:
+    st.session_state.pop("rec_events", None)
+    st.session_state["label_map"] = {}
+    st.session_state["notes_map"] = {}
 
-with st.spinner(
-    "🔍 Finding the best events for your profile… this may take 15–20 seconds"
-):
-    events = recommend_real_events_from_strava(
-        strava_df=strava,
-        profile_row=profile,
-        display_name=profile["name"],
-        time_horizon=time_horizon,
-    )
+# Fetch only when no valid cache exists (first run, manual refresh, or key change).
+if "rec_events" not in st.session_state:
+    with st.spinner(
+        "🔍 Finding the best events for your profile… this may take 15–20 seconds"
+    ):
+        _fetched = recommend_real_events_from_strava(
+            strava_df=strava,
+            profile_row=profile,
+            display_name=profile["name"],
+            time_horizon=time_horizon,
+        )
+    st.session_state["rec_events"] = _fetched
+    st.session_state["rec_cache_key"] = cache_key
+
+# Single authoritative reference used everywhere below.
+events = st.session_state["rec_events"]
 
 # --------------------------------------------------
 # Safety checks
@@ -97,7 +128,17 @@ if not all(col in events.columns for col in required_cols):
     st.stop()
 
 # --------------------------------------------------
-# Display results
+# Initialize label / notes maps BEFORE the events loop
+# (guards against the maps being absent on first run)
+# --------------------------------------------------
+
+if "label_map" not in st.session_state:
+    st.session_state["label_map"] = {}
+if "notes_map" not in st.session_state:
+    st.session_state["notes_map"] = {}
+
+# --------------------------------------------------
+# Display results header
 # --------------------------------------------------
 
 st.subheader("🏁 Top Real-World Event Matches")
@@ -108,11 +149,12 @@ st.caption("Optional: label events (Great/OK/Bad) to improve ranking over time."
 # Model diagnostics (labels-based)
 # --------------------------------------------------
 with st.expander("📊 Model diagnostics (from saved labels)", expanded=False):
-    labels_path = _Path("data/labels/real_event_labels.csv")
+    labels_path = PROJECT_ROOT / "data" / "labels" / "real_event_labels.csv"
     if labels_path.exists():
         lab = pd.read_csv(labels_path)
         st.write(
-            f"Rows: {len(lab)} | Unique profiles: {lab['profile_name'].nunique() if 'profile_name' in lab.columns else 'n/a'}"
+            f"Rows: {len(lab)} | Unique profiles: "
+            f"{lab['profile_name'].nunique() if 'profile_name' in lab.columns else 'n/a'}"
         )
         cols_diag = st.columns([1, 1, 2])
         with cols_diag[0]:
@@ -120,7 +162,8 @@ with st.expander("📊 Model diagnostics (from saved labels)", expanded=False):
                 try:
                     info = train_ranker_from_labels(labels_path)
                     st.success(
-                        f"Trained on {info['trained_rows']} rows. Saved: {info['model_path']}"
+                        f"Trained on {info['trained_rows']} rows. "
+                        f"Saved: {info['model_path']}"
                     )
                     st.rerun()
                 except Exception as e:
@@ -137,6 +180,7 @@ with st.expander("📊 Model diagnostics (from saved labels)", expanded=False):
             if rep:
                 st.write("Latest evaluation:")
                 st.json(rep)
+
         if not lab.empty and {
             "label",
             "features_json",
@@ -145,8 +189,6 @@ with st.expander("📊 Model diagnostics (from saved labels)", expanded=False):
             "labeled_at_utc",
         }.issubset(lab.columns):
             # Baseline evaluation from logged compatibility_score
-            import json as _json
-
             feats = lab["features_json"].apply(
                 lambda s: _json.loads(s) if isinstance(s, str) and s.strip() else {}
             )
@@ -165,7 +207,10 @@ with st.expander("📊 Model diagnostics (from saved labels)", expanded=False):
                 + lab["labeled_at_utc"].astype(str).str.slice(0, 10)
             )
             rep = evaluate_ranker(
-                lab, query_col="query_id", label_col="label", score_col="baseline_score"
+                lab,
+                query_col="query_id",
+                label_col="label",
+                score_col="baseline_score",
             )
             st.write(rep)
 
@@ -190,14 +235,16 @@ with st.expander("📊 Model diagnostics (from saved labels)", expanded=False):
                     y_true = (lab["label"].astype(int) >= 1).astype(int).to_numpy()
                     y_prob = (conf_pct.to_numpy(dtype=float) / 100.0).astype(float)
                     st.write(
-                        f"Brier score (lower is better): **{brier_score(y_true, y_prob):.4f}**"
+                        f"Brier score (lower is better): "
+                        f"**{brier_score(y_true, y_prob):.4f}**"
                     )
                     st.dataframe(
                         pd.DataFrame(calibration_table(y_true, y_prob, n_bins=10))
                     )
                 else:
                     st.info(
-                        "Confidence diagnostics unavailable (train model to generate calibrator)."
+                        "Confidence diagnostics unavailable "
+                        "(train model to generate calibrator)."
                     )
             except Exception:
                 st.info("Confidence diagnostics unavailable.")
@@ -206,11 +253,9 @@ with st.expander("📊 Model diagnostics (from saved labels)", expanded=False):
     else:
         st.info("No labels saved yet. Label a few events and click 'Save labels'.")
 
-# Keep label widgets stable across reruns
-if "label_map" not in st.session_state:
-    st.session_state["label_map"] = {}
-if "notes_map" not in st.session_state:
-    st.session_state["notes_map"] = {}
+# --------------------------------------------------
+# Events display loop
+# --------------------------------------------------
 
 for _, row in events.iterrows():
     # ── Event category badge ───────────────────────────────────────────────
@@ -322,11 +367,13 @@ for _, row in events.iterrows():
     elif isinstance(src_url, str) and src_url.startswith("http"):
         st.link_button("🔗 Event info", src_url)
 
-    # ---------------------------------------------
-    # Labeling UI (Step 2)
-    # ---------------------------------------------
+    # ── Labeling UI ────────────────────────────────────────────────────────
+    # Strip all components so the key always matches what append_labels builds
+    # via the _event_key() helper in labeling.py.
     event_key = (
-        f"{row.get('event_name', '')}|{row.get('date', '')}|{row.get('location', '')}"
+        f"{str(row.get('event_name', '')).strip()}|"
+        f"{str(row.get('date', '')).strip()}|"
+        f"{str(row.get('location', '')).strip()}"
     )
     cols = st.columns([1, 2])
     with cols[0]:
@@ -349,9 +396,20 @@ for _, row in events.iterrows():
 
     st.divider()
 
-# ---------------------------------------------
+# --------------------------------------------------
+# Labeled-count badge
+# --------------------------------------------------
+
+labeled_count = sum(1 for v in st.session_state["label_map"].values() if v is not None)
+if labeled_count > 0:
+    st.caption(f"✅ {labeled_count} event(s) labeled and ready to save.")
+else:
+    st.caption("No events labeled yet — select Great / OK / Bad on any event above.")
+
+# --------------------------------------------------
 # Persist labels
-# ---------------------------------------------
+# --------------------------------------------------
+
 if st.button("Save labels", type="primary"):
     saved = append_labels(
         profile=profile,
@@ -363,6 +421,19 @@ if st.button("Save labels", type="primary"):
         notes_map=st.session_state["notes_map"],
     )
     if saved > 0:
-        st.success(f"Saved {saved} label(s) to data/labels/real_event_labels.csv")
+        st.success(f"✅ Saved {saved} label(s) to data/labels/real_event_labels.csv")
+
+        # Auto-retrain suggestion once enough labels have accumulated
+        _labels_path = PROJECT_ROOT / "data" / "labels" / "real_event_labels.csv"
+        if _labels_path.exists():
+            try:
+                _total = len(pd.read_csv(_labels_path))
+                if _total >= 10:
+                    st.info(
+                        "💡 You now have enough labels to train the model. "
+                        "Go to 'Model diagnostics' → 'Train model now'."
+                    )
+            except Exception:
+                pass
     else:
         st.info("No labels selected yet.")

@@ -140,7 +140,38 @@ with s2:
     try:
         strava_ok = os.path.exists(STRAVA_CSV) and os.path.getsize(STRAVA_CSV) > 0
         if strava_ok:
-            st.success("✅ **Training Data** · Loaded")
+            # Check ownership — only count as "loaded" if it belongs to the current user
+            _strava_owner_path = (
+                PROJECT_ROOT / "data" / "user_input" / "strava_owner.json"
+            )
+            _strava_owner = None
+            if _strava_owner_path.exists():
+                import json as _json
+
+                try:
+                    with open(_strava_owner_path, encoding="utf-8") as _f:
+                        _strava_owner = _json.load(_f).get("profile_name")
+                except Exception:
+                    pass
+
+            _profile_name = ""
+            if os.path.exists(PROFILES_CSV) and os.path.getsize(PROFILES_CSV) > 0:
+                import csv as _csv
+
+                try:
+                    with open(PROFILES_CSV, newline="", encoding="utf-8") as _f:
+                        _rows = list(_csv.DictReader(_f))
+                    if _rows:
+                        _profile_name = str(_rows[-1].get("name", "")).strip().lower()
+                except Exception:
+                    pass
+
+            if _strava_owner is None:
+                st.warning("⚠️ **Training Data** · Sample data (not yours)")
+            elif _strava_owner.strip().lower() != _profile_name:
+                st.warning(f"⚠️ **Training Data** · Belongs to {_strava_owner}")
+            else:
+                st.success("✅ **Training Data** · Loaded")
         else:
             st.warning("⚠️ **Training Data** · No data found")
     except Exception:

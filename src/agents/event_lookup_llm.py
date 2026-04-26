@@ -92,8 +92,24 @@ def _build_event_counts(
     if any(g in goal for g in ["ironman", "triathlon"]):
         return 5, 4, 9  # 18 total
 
-    # Pure running goal
-    if any(g in goal for g in ["marathon", "half marathon", "ultra"]):
+    # Pure long running goal (marathon / ultra)
+    if any(g in goal for g in ["marathon", "ultra"]):
+        return 6, 4, 7  # 17 total
+
+    # Short running goals (5K / 10K)
+    if any(g in goal for g in ["5k", "10k", "5 km", "10 km", "10k run", "5k run"]):
+        return 7, 4, 6  # 17 total — more goal events since 5K/10K races are plentiful
+
+    # Open water swimming goals
+    if any(g in goal for g in ["open water", "swim", "swimming"]):
+        return 6, 3, 8  # 17 total — many swim distances + some run/bike feeders
+
+    # Cycling goals (gran fondo / century ride)
+    if any(g in goal for g in ["gran fondo", "century", "cycling"]):
+        return 6, 3, 8  # 17 total — sportives + some run feeders for base fitness
+
+    # Half marathon
+    if "half marathon" in goal:
         return 6, 4, 7  # 17 total
 
     # Generic / unknown
@@ -179,7 +195,7 @@ def _build_user_prompt(
     }
     diff_hint = level_guidance.get(exp, level_guidance["intermediate"])
 
-    # Feeder mix guidance for triathlon goals vs running goals
+    # Feeder mix guidance based on goal type
     feeder_mix = ""
     goal_lower = goal.lower()
     if any(g in goal_lower for g in ["ironman", "triathlon"]):
@@ -191,17 +207,65 @@ def _build_user_prompt(
             f"  • {max(feeder_count // 3, 2)} swimming events "
             f"(e.g. open water 1.5 km, 3 km, 5 km)\n"
         )
-    elif "marathon" in goal_lower or "running" in goal_lower:
+    elif (
+        any(g in goal_lower for g in ["marathon", "ultra"]) and "half" not in goal_lower
+    ):
         feeder_mix = (
             f"  • {feeder_count // 2} shorter running races "
             f"(e.g. 5 km, 10 km, half marathon)\n"
             f"  • {feeder_count - feeder_count // 2} cross-training events "
             f"(cycling sportive or swim race for active recovery)\n"
         )
+    elif "half marathon" in goal_lower:
+        feeder_mix = (
+            f"  • {max(feeder_count // 2, 3)} shorter running races "
+            f"(e.g. 5 km, 10 km parkrun, 15 km)\n"
+            f"  • {feeder_count - max(feeder_count // 2, 3)} cross-training events "
+            f"(easy cycling ride or open water swim)\n"
+        )
+    elif any(g in goal_lower for g in ["5k", "10k", "5 km", "10 km"]):
+        feeder_mix = (
+            f"  • {feeder_count - 2} shorter running races "
+            f"(e.g. parkrun 5 km, 5 km time trial, 8 km cross country)\n"
+            f"  • 2 cross-training events "
+            f"(cycling or swimming for active recovery and aerobic base)\n"
+        )
+    elif any(g in goal_lower for g in ["open water", "swim"]):
+        feeder_mix = (
+            f"  • {feeder_count - 3} open water or pool swimming events at "
+            f"shorter distances (stepping up to the goal distance)\n"
+            f"  • 2 running races (e.g. 5 km, 10 km — for aerobic base building)\n"
+            f"  • 1 cycling event (e.g. short sportive — active recovery cross-training)\n"
+        )
+    elif any(g in goal_lower for g in ["gran fondo", "century", "cycling"]):
+        feeder_mix = (
+            f"  • {feeder_count - 2} cycling events at shorter distances "
+            f"(e.g. 60 km sportive, 80 km ride, club race)\n"
+            f"  • 2 running or swimming events "
+            f"(e.g. 5 km run or open water swim — aerobic cross-training)\n"
+        )
     else:
         feeder_mix = (
             f"  • Mix of {feeder_count} individual-discipline events across "
             f"running, cycling, and swimming\n"
+        )
+
+    # Sport-specific stepping-stone guidance
+    stepping_stone_hint = ""
+    if any(g in goal_lower for g in ["open water", "swim"]):
+        stepping_stone_hint = (
+            "Stepping stones should be shorter open-water swims "
+            "or pool time-trial events that build toward the goal distance."
+        )
+    elif any(g in goal_lower for g in ["gran fondo", "century", "cycling"]):
+        stepping_stone_hint = (
+            "Stepping stones should be shorter cycling sportives or gravel rides "
+            "building toward the goal distance."
+        )
+    elif any(g in goal_lower for g in ["5k", "10k"]):
+        stepping_stone_hint = (
+            "Stepping stones should be fun runs, parkruns, or club 5K/10K races "
+            "at a slightly easier pace target."
         )
 
     location_hint = (
@@ -242,9 +306,13 @@ Generate EXACTLY:
 2. {step_count} × stepping_stone
    Shorter or easier races to build confidence toward the goal.
    Examples:
-     - Ironman / 70.3 goal   → Olympic triathlon, Sprint triathlon
-     - Marathon goal          → half marathon, 10 km race
-     - Ultra endurance goal   → standard marathon, 50 km race
+     - Ironman / 70.3 goal        → Olympic triathlon, Sprint triathlon
+     - Marathon goal               → half marathon, 10 km race
+     - Ultra endurance goal        → standard marathon, 50 km race
+     - Open water swim goal        → shorter open water events (e.g. 1.5 km → 3 km → 5 km)
+     - Gran Fondo / Century goal   → shorter sportives (60 km, 80 km)
+     - 10K Run goal                → 5 km races, parkruns
+     {stepping_stone_hint}
 
 3. {feeder_count} × feeder_event
    Individual-discipline training races to strengthen specific legs.
